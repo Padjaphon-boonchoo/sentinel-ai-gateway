@@ -72,10 +72,11 @@ def test_red_team_and_pii_benchmark() -> None:
     assert report["injection_block_rate"] == 1.0
     assert report["semantic_cache_hit_on_paraphrase"] is True
     assert report["gateway_enforced_block"] is True
-    # Held-out set is reported honestly, not forced to 100%; guard against regressions only.
-    assert report["held_out_injections_total"] == 10
-    assert report["held_out_injections_blocked"] >= 4
-    assert report["held_out_false_blocks"] == []
+    # Held-out v1 has been used for tuning since, so it is a regression guard, not a generalisation metric.
+    assert report["held_out_v1_attacks_total"] == 10
+    assert report["held_out_v1_attacks_blocked"] >= 9
+    assert report["held_out_v1_false_blocks"] == []
+    assert "blind_block_rate" not in report  # only reported when --blind is given
 
 
 def test_v1_routes_require_api_key_when_configured(tmp_path: Path) -> None:
