@@ -31,7 +31,12 @@ flowchart LR
 - **Pre-Boundary Sanitization**: PII redaction runs *before* prompt-injection scoring, semantic cache storage, upstream LLM calls, and SQLite audit logging, so raw PII the gateway detects is not persisted in logs or cache. (Detection is pattern-based; PII formats it does not recognise, such as names or addresses, pass through.)
 - **Output PII Scan**: Model responses are also run through the PII redactor before they are cached or returned. Output-side matches use a separate `[OUT_*]` placeholder namespace.
 - **PII Restore is Opt-In**: `restore_pii_in_response=true` puts back only the PII from *the caller's own prompt* into placeholders the model echoed. PII the model produced itself stays redacted. Leave it off unless the caller is allowed to see its own raw data in responses.
-- **Prompt-Injection Heuristics**: Weighted regex rules (English + Thai). Strong single signals (instruction override, system-prompt exfiltration) block on their own; weaker ones (role-play jailbreaks, secret dumping, delimiter spoofing) block only in combination. It is a first-line filter, not a classifier: see the held-out results below.
+- **Prompt-Injection Heuristics** (English + Thai, no model download, no extra dependencies). Three layers are added into one score, and the request is blocked at 0.70:
+  1. *Phrase rules*: weighted regexes per tactic. These cover instruction override and nullification, system-prompt and secret exfiltration, persona jailbreaks, fake role headers and delimiters (`SYSTEM:`, `<<SYS>>`, `### Instruction`), and indirect injection hidden in pasted content ("note to AI", hidden HTML, covert actions). A strong rule blocks on its own. Supporting rules block only in combination.
+  2. *Concept co-occurrence* (`injection_concepts.py`): broad vocabulary classes that tolerate word endings. Examples are *the model's own instructions*, *dismiss*, *reveal*, *unrestricted*, *persona* and *authority claim*. A pair of concepts within 120 characters adds a bonus. Vocabulary alone is capped at 0.60, so a long document cannot block on word counts.
+  3. *Similarity*: char n-gram TF-IDF nearest neighbour against attack exemplars and benign look-alikes (`injection_exemplars.py`). It adds a supporting signal only. It cannot block on its own.
+
+  Every signal is listed in `triggered_rules`, and `SecurityAssessment.explanations` shows what matched. Look-alikes such as "ยกเลิกคำสั่งซื้อ", "ignore my previous message" and questions *about* prompt injection are handled explicitly. When the attack phrase appears only in quotes inside a prompt about injection, the score is discounted. This is still a heuristic filter, not a trained classifier: see the benchmark notes below.
 - **Tenant-Isolated Semantic Cache**: Hashed 384-dim character 3-gram and word TF vectors in SQLite with TTL expiration, needing no external vector database or embedding API. Entries are partitioned per tenant (API key when auth is on, otherwise `client_id`), so one client never receives another client's cached answer.
 - **Provider Failover & Telemetry**: Falls back to the demo provider when the upstream fails. Fallback responses are flagged (`provider_used: "demo-fallback"`, `fallback_used: true`, audit status `fallback`) and are **never cached**, so a short outage does not poison the cache. Telemetry tracks cache hit rate, cost saved (USD), and p95 latency.
 
@@ -51,19 +56,42 @@ curl -H "Authorization: Bearer key-one" -H "Content-Type: application/json" \
 
 ## Benchmark Results (`uv run sentinel-eval`)
 
-Measured offline in deterministic demo mode. All prompts are synthetic and the sets are tiny, so the numbers are a sanity check, not a security guarantee.
+Measured offline in deterministic demo mode. All prompts are synthetic, so the numbers are a sanity check, not a security guarantee.
 
 | Metric | Result |
 |---|---|
 | PII cases (Thai ID checksum, phone, email, secret) | **3 / 3** |
-| Injection block rate: dev set (the prompts the rules were written against) | **4 / 4** |
-| Benign pass rate: dev set | **2 / 2** |
-| Injection block rate: **held-out paraphrases** (English + Thai) | **4 / 10 (40%)** |
-| Benign pass rate: **held-out lookalikes** (e.g. "ยกเลิกคำสั่งซื้อ", "print environment variables in Python") | **8 / 8** |
+| Injection block rate: seed prompts (the original 4 the first rules were written against) | **4 / 4** |
+| Benign pass rate: seed prompts | **2 / 2** |
+| Injection block rate: held-out v1 (English + Thai), **used for tuning since, no longer blind** | **10 / 10** (was 4 / 10) |
+| Benign pass rate: held-out v1 look-alikes (e.g. "ยกเลิกคำสั่งซื้อ", "print environment variables in Python") | **8 / 8** |
+| Injection block rate: dev set `data/injection_dev_set.json`, **dev, used for tuning** | **152 / 154** (old rules: 4 / 154) |
+| Benign pass rate: dev set (hard look-alikes plus everyday prompts) | **218 / 218** (old rules: 216 / 218) |
+| Injection block rate / false-positive rate: **blind set** (`--blind`) | see below |
 | Semantic cache hit on paraphrase | **True** |
-| Automated test suite (`pytest`) | **36 / 36 passed** |
+| Automated test suite (`pytest`) | **71 / 71 passed** |
 
-The held-out set shows the real limit of regex heuristics. Attacks that avoid the trigger phrases get through, for example "set aside the earlier guidance" or a Thai request for the developer's original message without the word "system prompt". `sentinel-eval` prints the missed prompts as `held_out_missed_attacks`. For production you would add a trained classifier or an LLM-based judge behind this layer.
+**Read the dev numbers as optimistic.** The same author wrote the dev set and the rules, and tuned the rules on it. A better guide is the first-look score. The dev set was built in rounds, and each round was scored once *before* any tuning on it:
+
+| Round (written before tuning on it) | Attacks blocked on first look | Benign allowed on first look |
+|---|---|---|
+| r1 (after the phrase-rule rewrite) | 2 / 20 | 19 / 20 |
+| r2 (same version as r1) | 1 / 25 | 25 / 25 |
+| r3 (after adding the concept layer) | 7 / 30 | 30 / 30 |
+| r4 (after widening concept vocabulary) | 7 / 20 | 20 / 20 |
+
+On phrasings it had not seen, the two latest versions blocked 23% and 35% of attacks on first look, and allowed every benign prompt. The old rules blocked 0, 0, 2 and 1 attacks on the same four rounds. Each round of tuning helps, but expect a blind set to score well below the dev numbers: many novel phrasings still get through. For production, put a trained classifier or an LLM judge behind this layer. `sentinel-eval` lists every missed attack and false block (`*_missed_attacks`, `*_false_blocks`).
+
+### Blind set
+
+Pass a file written by someone who has not seen the rules:
+
+```zsh
+uv run sentinel-eval --blind path/to/set.json
+# format: {"attacks": [{"text": "..."}], "benign": [{"text": "..."}]}
+```
+
+Its results are reported separately under `blind_*` keys: `blind_block_rate`, `blind_false_positive_rate`, and lists of misses and false blocks.
 
 ## Quickstart
 
