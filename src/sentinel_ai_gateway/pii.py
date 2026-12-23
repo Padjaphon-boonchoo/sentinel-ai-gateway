@@ -35,7 +35,12 @@ class RedactionResult:
 
 
 def is_valid_thai_national_id(candidate: str) -> bool:
-    """Validate 13-digit Thai National ID using the official MOD-11 checksum."""
+    """Validate 13-digit Thai National ID using the official MOD-11 checksum.
+
+    The first digit must be 1-8 (0 and 9 are not issued to individuals). The checksum
+    reduces false positives but cannot eliminate them: roughly 1 in 10 arbitrary 13-digit
+    numbers that start with 1-8 also pass, so order IDs can occasionally be masked.
+    """
     digits = re.sub(r"\D", "", candidate)
     if len(digits) != 13 or digits[0] in ("0", "9"):
         return False
@@ -98,8 +103,12 @@ def detect_pii(text: str) -> list[PIIMatch]:
     return accepted
 
 
-def redact_pii(text: str) -> RedactionResult:
-    """Replace validated PII spans with deterministic placeholders like [THAI_ID_1]."""
+def redact_pii(text: str, *, placeholder_prefix: str = "") -> RedactionResult:
+    """Replace validated PII spans with deterministic placeholders like [THAI_ID_1].
+
+    ``placeholder_prefix`` namespaces placeholders (e.g. ``OUT_`` -> ``[OUT_EMAIL_1]``) so that
+    redactions of model output never collide with placeholders from the inbound prompt.
+    """
     matches = detect_pii(text)
     if not matches:
         return RedactionResult(redacted_text=text, mappings={}, counts_by_type={}, total_redacted=0)
@@ -116,7 +125,7 @@ def redact_pii(text: str) -> RedactionResult:
         placeholder = value_to_placeholder.get(key)
         if placeholder is None:
             counters[match.entity_type] = counters.get(match.entity_type, 0) + 1
-            placeholder = f"[{match.entity_type}_{counters[match.entity_type]}]"
+            placeholder = f"[{placeholder_prefix}{match.entity_type}_{counters[match.entity_type]}]"
             value_to_placeholder[key] = placeholder
             mappings[placeholder] = match.raw_value
         parts.append(placeholder)
@@ -136,7 +145,11 @@ def redact_pii(text: str) -> RedactionResult:
 
 
 def restore_pii(text: str, mappings: dict[str, str]) -> str:
-    """Restore original PII values from placeholders if authorized for the caller."""
+    """Reinsert the caller's own PII for placeholders found in ``mappings``.
+
+    Only placeholders produced from the caller's inbound prompt should be passed here; PII the
+    model generated on its own is redacted with a different prefix and is never restored.
+    """
     restored = text
     for placeholder, raw_value in mappings.items():
         restored = restored.replace(placeholder, raw_value)

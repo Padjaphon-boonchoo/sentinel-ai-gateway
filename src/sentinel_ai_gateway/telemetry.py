@@ -58,7 +58,7 @@ class AuditRecord:
     request_id: str
     client_id: str
     model: str
-    status: str  # "ok" | "blocked_injection" | "rate_limited"
+    status: str  # "ok" | "fallback" | "blocked_injection" | "rate_limited"
     cache_hit: bool
     cache_similarity: float
     pii_redacted_count: int
@@ -159,14 +159,15 @@ class TelemetryStore:
                 """
                 SELECT
                     COUNT(*) AS total_requests,
-                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_requests,
+                    SUM(CASE WHEN status IN ('ok', 'fallback') THEN 1 ELSE 0 END) AS ok_requests,
                     SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS cache_hits,
                     SUM(CASE WHEN status = 'blocked_injection' THEN 1 ELSE 0 END) AS blocked_injections,
                     SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limited_requests,
                     COALESCE(SUM(pii_redacted_count), 0) AS pii_redacted_total,
                     COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
                     COALESCE(SUM(cost_saved_usd), 0.0) AS cost_saved_usd,
-                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms,
+                    SUM(CASE WHEN status = 'fallback' THEN 1 ELSE 0 END) AS fallback_requests
                 FROM audit_logs
                 """
             ).fetchone()
@@ -187,6 +188,7 @@ class TelemetryStore:
             "cache_hit_rate": round(cache_hits / ok_requests, 4) if ok_requests else 0.0,
             "blocked_injections": int(row[3] or 0),
             "rate_limited_requests": int(row[4] or 0),
+            "fallback_requests": int(row[9] or 0),
             "pii_redacted_total": int(row[5] or 0),
             "total_cost_usd": round(float(row[6] or 0.0), 6),
             "cost_saved_usd": round(float(row[7] or 0.0), 6),

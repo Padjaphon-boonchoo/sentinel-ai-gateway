@@ -1,4 +1,4 @@
-"""Core gateway orchestration: rate limit -> PII redaction -> security -> cache -> LLM -> telemetry."""
+"""Gateway pipeline: rate limit -> PII redaction -> injection guard -> cache -> LLM -> output PII scan -> telemetry."""
 
 from __future__ import annotations
 
@@ -48,7 +48,12 @@ class GatewayRequest:
     client_id: str = "default"
     model: str | None = None
     bypass_cache: bool = False
+    # Opt-in: reinsert the caller's own prompt PII into placeholders echoed by the model.
     restore_pii_in_response: bool = False
+    # Cache partition. Defaults to client_id; the HTTP layer sets it from the API key when auth is on.
+    tenant_id: str | None = None
+    # Rate-limit bucket. Defaults to client_id; the HTTP layer sets it from API key or client IP.
+    rate_limit_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,8 @@ class GatewayResponse:
     cost_saved_usd: float
     latency_ms: float
     rate_limit_remaining: int
+    fallback_used: bool = False
+    response_pii_redacted_count: int = 0
 
 
 class GatewayService:
@@ -117,9 +124,11 @@ class GatewayService:
 
         model = (request.model or self._settings.default_model).strip() or self._settings.default_model
         client_id = request.client_id.strip() or "default"
+        tenant = request.tenant_id or client_id
+        rate_key = request.rate_limit_key or client_id
 
         # 1. Rate limiting
-        rl = self._rate_limiter.check(client_id)
+        rl = self._rate_limiter.check(rate_key)
         if not rl.allowed:
             elapsed = round((time.perf_counter() - start) * 1000, 2)
             self._telemetry.record(
@@ -182,7 +191,7 @@ class GatewayService:
 
         # 4. Semantic Cache lookup
         if not request.bypass_cache:
-            hit = self._cache.lookup(safe_prompt, model)
+            hit = self._cache.lookup(safe_prompt, model, tenant=tenant)
             if hit is not None:
                 elapsed = round((time.perf_counter() - start) * 1000, 2)
                 saved = estimate_cost_usd(model, hit.prompt_tokens, hit.completion_tokens)
@@ -229,18 +238,31 @@ class GatewayService:
                 )
 
         # 5. Upstream call with fallback routing
+        fallback_used = False
         try:
             upstream = self._primary.complete(safe_prompt, model)
         except Exception:
+            if self._primary is self._fallback:
+                raise
             upstream = self._fallback.complete(safe_prompt, model)
+            fallback_used = True
 
-        self._cache.store(
-            safe_prompt,
-            model,
-            upstream.text,
-            prompt_tokens=upstream.prompt_tokens,
-            completion_tokens=upstream.completion_tokens,
-        )
+        # 6. Output-side PII scan: the model may emit PII it was never given (hallucinated or
+        # memorized). Redact with a distinct prefix so restore_pii can never re-expose it.
+        output_redaction = redact_pii(upstream.text, placeholder_prefix="OUT_")
+        safe_output = output_redaction.redacted_text
+
+        # Never cache degraded fallback answers: they would be served for the full TTL even after
+        # the primary provider recovers.
+        if not fallback_used:
+            self._cache.store(
+                safe_prompt,
+                model,
+                safe_output,
+                prompt_tokens=upstream.prompt_tokens,
+                completion_tokens=upstream.completion_tokens,
+                tenant=tenant,
+            )
 
         elapsed = round((time.perf_counter() - start) * 1000, 2)
         cost = estimate_cost_usd(model, upstream.prompt_tokens, upstream.completion_tokens)
@@ -249,10 +271,10 @@ class GatewayService:
                 request_id=request_id,
                 client_id=client_id,
                 model=model,
-                status="ok",
+                status="fallback" if fallback_used else "ok",
                 cache_hit=False,
                 cache_similarity=0.0,
-                pii_redacted_count=redaction.total_redacted,
+                pii_redacted_count=redaction.total_redacted + output_redaction.total_redacted,
                 injection_score=security.score,
                 prompt_tokens=upstream.prompt_tokens,
                 completion_tokens=upstream.completion_tokens,
@@ -263,11 +285,11 @@ class GatewayService:
             )
         )
 
-        out_text = restore_pii(upstream.text, redaction.mappings) if request.restore_pii_in_response else upstream.text
+        out_text = restore_pii(safe_output, redaction.mappings) if request.restore_pii_in_response else safe_output
         return GatewayResponse(
             request_id=request_id,
             model=model,
-            provider_used=upstream.provider_name,
+            provider_used=f"{upstream.provider_name}-fallback" if fallback_used else upstream.provider_name,
             response_text=out_text,
             redacted_prompt=safe_prompt,
             pii_redacted_count=redaction.total_redacted,
@@ -281,4 +303,6 @@ class GatewayService:
             cost_saved_usd=0.0,
             latency_ms=elapsed,
             rate_limit_remaining=rl.remaining,
+            fallback_used=fallback_used,
+            response_pii_redacted_count=output_redaction.total_redacted,
         )

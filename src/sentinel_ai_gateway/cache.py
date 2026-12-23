@@ -83,9 +83,14 @@ class SemanticCache:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(semantic_cache)").fetchall()}
+            if columns and "tenant" not in columns:
+                # Pre-tenant schema: entries were shared across clients. Drop them (it is only a cache).
+                conn.execute("DROP TABLE semantic_cache")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS semantic_cache (
+                    tenant TEXT NOT NULL,
                     prompt_hash TEXT NOT NULL,
                     model TEXT NOT NULL,
                     normalized_prompt TEXT NOT NULL,
@@ -94,13 +99,13 @@ class SemanticCache:
                     prompt_tokens INTEGER NOT NULL,
                     completion_tokens INTEGER NOT NULL,
                     created_at REAL NOT NULL,
-                    PRIMARY KEY (prompt_hash, model)
+                    PRIMARY KEY (tenant, prompt_hash, model)
                 )
                 """
             )
 
-    def lookup(self, prompt: str, model: str) -> CacheHit | None:
-        """Find an unexpired exact or semantically similar cached response."""
+    def lookup(self, prompt: str, model: str, *, tenant: str = "default") -> CacheHit | None:
+        """Find an unexpired exact or semantically similar cached response for ``tenant`` only."""
         normed = normalize_prompt(prompt)
         if not normed:
             return None
@@ -113,9 +118,9 @@ class SemanticCache:
                 """
                 SELECT response_text, prompt_tokens, completion_tokens
                 FROM semantic_cache
-                WHERE prompt_hash = ? AND model = ? AND created_at >= ?
+                WHERE tenant = ? AND prompt_hash = ? AND model = ? AND created_at >= ?
                 """,
-                (prompt_hash, model, cutoff),
+                (tenant, prompt_hash, model, cutoff),
             ).fetchone()
             if exact_row is not None:
                 return CacheHit(
@@ -131,11 +136,11 @@ class SemanticCache:
                 """
                 SELECT embedding_json, response_text, prompt_tokens, completion_tokens
                 FROM semantic_cache
-                WHERE model = ? AND created_at >= ?
+                WHERE tenant = ? AND model = ? AND created_at >= ?
                 ORDER BY created_at DESC
                 LIMIT 250
                 """,
-                (model, cutoff),
+                (tenant, model, cutoff),
             ).fetchall()
 
         best_sim = -1.0
@@ -165,8 +170,9 @@ class SemanticCache:
         *,
         prompt_tokens: int,
         completion_tokens: int,
+        tenant: str = "default",
     ) -> None:
-        """Persist sanitized prompt embedding and response into SQLite cache."""
+        """Persist sanitized prompt embedding and response into the ``tenant``'s cache partition."""
         normed = normalize_prompt(prompt)
         if not normed:
             return
@@ -179,9 +185,9 @@ class SemanticCache:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO semantic_cache (
-                    prompt_hash, model, normalized_prompt, embedding_json,
+                    tenant, prompt_hash, model, normalized_prompt, embedding_json,
                     response_text, prompt_tokens, completion_tokens, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (prompt_hash, model, normed, emb_json, response_text, prompt_tokens, completion_tokens, now),
+                (tenant, prompt_hash, model, normed, emb_json, response_text, prompt_tokens, completion_tokens, now),
             )
