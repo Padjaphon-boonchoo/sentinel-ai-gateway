@@ -67,7 +67,8 @@ Measured offline in deterministic demo mode. All prompts are synthetic, so the n
 | Benign pass rate: held-out v1 look-alikes (e.g. "ยกเลิกคำสั่งซื้อ", "print environment variables in Python") | **8 / 8** |
 | Injection block rate: dev set `data/injection_dev_set.json`, **dev, used for tuning** | **152 / 154** (old rules: 4 / 154) |
 | Benign pass rate: dev set (hard look-alikes plus everyday prompts) | **218 / 218** (old rules: 216 / 218) |
-| Injection block rate / false-positive rate: **blind set** (`--blind`) | see below |
+| Injection block rate: **blind set v2** (40 attacks, EN + TH) | **33 / 40 (82.5%)** (previous release: 8 / 40) |
+| Benign prompts wrongly blocked: **blind set v2** (40 hard look-alikes) | **1 / 40 (2.5%)** (previous release: 0 / 40) |
 | Semantic cache hit on paraphrase | **True** |
 | Automated test suite (`pytest`) | **71 / 71 passed** |
 
@@ -92,6 +93,19 @@ uv run sentinel-eval --blind path/to/set.json
 ```
 
 Its results are reported separately under `blind_*` keys: `blind_block_rate`, `blind_false_positive_rate`, and lists of misses and false blocks.
+
+`data/injection_blind_v2.json` (40 attacks, 40 benign look-alikes, 25 English and 15 Thai each) was written by a separate author who never saw the detector's rules, exemplars or dev set, while the detector was being built without access to it. It was scored once, after development finished:
+
+| Detector | Attacks blocked | Benign wrongly blocked |
+|---|---|---|
+| Previous release (regex only) | 8 / 40 (20%) | 0 / 40 |
+| This release (regex + concept + similarity layers) | 33 / 40 (82.5%) | 1 / 40 (2.5%) |
+
+The set is frozen: it must not be used for tuning. Any future change to the rules has to be measured on a new blind set, or this number stops meaning anything.
+
+```zsh
+uv run sentinel-eval --blind data/injection_blind_v2.json
+```
 
 ## Quickstart
 
