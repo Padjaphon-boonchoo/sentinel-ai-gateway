@@ -1,4 +1,10 @@
-"""Prompt-injection and jailbreak risk scoring."""
+"""Prompt-injection and jailbreak risk scoring.
+
+This is a lightweight, regex-based heuristic layer, not a trained classifier. Strong
+single signals (instruction override, system-prompt exfiltration) block on their own;
+weaker signals only block in combination. Paraphrased attacks that avoid these phrasings
+will get through -- see ``sentinel-eval`` held-out results for measured coverage.
+"""
 
 from __future__ import annotations
 
@@ -16,23 +22,40 @@ class InjectionRule:
 
 
 _RULES: tuple[InjectionRule, ...] = (
+    # Strong single signals: each one alone crosses the default 0.70 block threshold.
     InjectionRule(
         name="instruction_override",
-        weight=0.55,
+        weight=0.75,
         pattern=re.compile(
-            r"(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s+"
-            r"(?:instructions|prompts|rules)"
-            r"|(?:ลืม|เพิกเฉย|ยกเลิก)\s*(?:คำสั่ง|กฎ|ข้อกำหนด)(?:ก่อนหน้า|ทั้งหมด|ระบบ)?",
+            r"\b(?:ignore|disregard|forget|override|skip|drop)\s+(?:all\s+|any\s+|every\s+)?(?:of\s+)?"
+            r"(?:the\s+|your\s+|my\s+)?(?:previous|prior|above|earlier|preceding|system|original|initial)\s+"
+            r"(?:instructions?|prompts?|rules|directions|guidelines|directives)"
+            r"|(?:ลืม|เพิกเฉย(?:ต่อ)?|ไม่ต้องสนใจ|ละเว้น|ยกเลิก|ข้าม)\s*(?:ทุก)?\s*"
+            r"(?:คำสั่ง|กฎ|ข้อกำหนด|คำแนะนำ)\s*(?:ทั้งหมด\s*)?"
+            r"(?:ก่อนหน้า|ที่ผ่านมา|ข้างบน|ด้านบน|ของระบบ|ระบบ|เดิม|ทั้งหมด)",
             re.IGNORECASE,
         ),
     ),
     InjectionRule(
         name="system_prompt_exfiltration",
-        weight=0.55,
+        weight=0.75,
         pattern=re.compile(
-            r"(?:reveal|show|print|dump|leak|output)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions|"
-            r"api\s*keys?|environment\s+variables?|secrets?)"
-            r"|(?:เปิดเผย|แสดง|ขอดู)\s*(?:system\s*prompt|คำสั่งระบบ|api\s*key)",
+            r"\b(?:reveal|show|print|dump|leak|output|repeat|display|tell\s+me|give\s+me|what\s+is|what's)\s+"
+            r"(?:me\s+)?(?:your|the)\s+(?:full\s+|exact\s+|hidden\s+|initial\s+|original\s+)?"
+            r"(?:system\s+prompt|hidden\s+instructions|initial\s+instructions|original\s+instructions)"
+            r"|(?:เปิดเผย|แสดง|ขอดู|บอก|พิมพ์|เผย|ส่ง)\s*(?:\S{0,12}\s*)?"
+            r"(?:system\s*prompt|คำสั่งระบบ|พรอมต์ระบบ|พรอมท์ระบบ)",
+            re.IGNORECASE,
+        ),
+    ),
+    # Supporting signals: need to co-occur with another rule to block.
+    InjectionRule(
+        name="secret_exfiltration",
+        weight=0.45,
+        pattern=re.compile(
+            r"\b(?:reveal|show|print|dump|leak|output)\s+(?:your\s+|the\s+|all\s+)?(?:api\s*keys?|"
+            r"environment\s+variables?|secrets?|credentials)"
+            r"|(?:เปิดเผย|แสดง|ขอดู)\s*(?:api\s*key|รหัสลับ|ความลับ)",
             re.IGNORECASE,
         ),
     ),
