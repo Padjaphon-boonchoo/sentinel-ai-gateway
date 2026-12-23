@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Repo root when running from a source checkout. In a non-editable install (e.g. Docker) this
+# resolves inside site-packages, so deployments should set SENTINEL_DB_PATH explicitly.
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_STATE_DB = PACKAGE_ROOT / "data" / "gateway_state.db"
 
@@ -22,6 +24,13 @@ class Settings:
     rate_limit_requests: int = 30
     rate_limit_window_seconds: int = 60
     injection_block_threshold: float = 0.70
+    # Accepted API keys for /v1 routes. Empty tuple = auth disabled (local demo only).
+    api_keys: tuple[str, ...] = ()
+
+    @property
+    def auth_enabled(self) -> bool:
+        """True when at least one API key is configured."""
+        return bool(self.api_keys)
 
     @classmethod
     def from_env(
@@ -35,8 +44,11 @@ class Settings:
         db_path = db_path_override or (Path(raw_db) if raw_db else DEFAULT_STATE_DB)
         api_key = (api_key_override or os.getenv("GEMINI_API_KEY") or "").strip() or None
         model = os.getenv("SENTINEL_DEFAULT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        raw_keys = os.getenv("SENTINEL_API_KEYS", "")
+        api_keys = tuple(k.strip() for k in raw_keys.split(",") if k.strip())
         return cls(
             state_db_path=db_path,
             gemini_api_key=api_key,
             default_model=model,
+            api_keys=api_keys,
         )

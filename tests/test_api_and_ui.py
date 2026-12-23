@@ -72,3 +72,53 @@ def test_red_team_and_pii_benchmark() -> None:
     assert report["injection_block_rate"] == 1.0
     assert report["semantic_cache_hit_on_paraphrase"] is True
     assert report["gateway_enforced_block"] is True
+    # Held-out set is reported honestly, not forced to 100%; guard against regressions only.
+    assert report["held_out_injections_total"] == 10
+    assert report["held_out_injections_blocked"] >= 4
+    assert report["held_out_false_blocks"] == []
+
+
+def test_v1_routes_require_api_key_when_configured(tmp_path: Path) -> None:
+    settings = Settings(state_db_path=tmp_path / "auth.db", api_keys=("test-key-1", "test-key-2"))
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/health").status_code == 200  # health stays public
+
+        body = {"prompt": "Hello", "client_id": "x"}
+        assert client.post("/v1/chat/completions", json=body).status_code == 401
+        assert client.get("/v1/metrics").status_code == 401
+        assert client.get("/v1/audit").status_code == 401
+        bad = client.get("/v1/metrics", headers={"Authorization": "Bearer wrong"})
+        assert bad.status_code == 401
+
+        ok = client.post("/v1/chat/completions", json=body, headers={"Authorization": "Bearer test-key-1"})
+        assert ok.status_code == 200
+        assert client.get("/v1/metrics", headers={"X-API-Key": "test-key-2"}).status_code == 200
+        assert client.get("/v1/audit", headers={"X-API-Key": "test-key-2"}).status_code == 200
+
+
+def test_rate_limit_keyed_on_api_key_not_client_id(tmp_path: Path) -> None:
+    settings = Settings(state_db_path=tmp_path / "rl.db", api_keys=("k1",), rate_limit_requests=2)
+    headers = {"X-API-Key": "k1"}
+    with TestClient(create_app(settings)) as client:
+        for i in range(2):
+            resp = client.post("/v1/chat/completions", json={"prompt": f"p{i}", "client_id": f"c{i}"}, headers=headers)
+            assert resp.status_code == 200
+        rotated = client.post("/v1/chat/completions", json={"prompt": "p3", "client_id": "fresh"}, headers=headers)
+        assert rotated.status_code == 429
+
+
+def test_cache_not_shared_across_api_keys(tmp_path: Path) -> None:
+    settings = Settings(state_db_path=tmp_path / "iso.db", api_keys=("k1", "k2"))
+    body = {"prompt": "Summarize the Q3 board memo", "client_id": "same"}
+    with TestClient(create_app(settings)) as client:
+        first = client.post("/v1/chat/completions", json=body, headers={"X-API-Key": "k1"})
+        other = client.post("/v1/chat/completions", json=body, headers={"X-API-Key": "k2"})
+        assert first.headers["X-Cache"] == "MISS"
+        assert other.headers["X-Cache"] == "MISS"
+
+
+def test_settings_reads_api_keys_from_env(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_API_KEYS", " a , b ,,")
+    assert Settings.from_env().api_keys == ("a", "b")
+    monkeypatch.delenv("SENTINEL_API_KEYS")
+    assert Settings.from_env().auth_enabled is False
